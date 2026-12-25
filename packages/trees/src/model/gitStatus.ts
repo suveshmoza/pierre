@@ -1,6 +1,7 @@
 import type { GitStatus, GitStatusEntry } from '../publicTypes';
 import { getGitStatusSignature } from '../utils/getGitStatusSignature';
 import { normalizeInputPath } from '../utils/normalizeInputPath';
+import { GitStatusOverrides } from './GitStatusOverrides';
 import type { FileTreeGitStatusPatch } from './publicTypes';
 
 export interface FileTreeGitStatusState {
@@ -86,18 +87,86 @@ export function resolveFileTreeGitStatusState(
   };
 }
 
+// Rendering only looks up individual paths. Build the ordered signature
+// once if a later full status replacement needs to compare it.
+function patchedGitStatusState(
+  statusByPath: ReadonlyMap<string, GitStatus>,
+  {
+    changeCountByDirectoryPath,
+    directoriesWithChanges,
+    ignoredDirectoryPaths,
+  }: Omit<FileTreeGitStatusState, 'signature' | 'statusByPath'>
+): FileTreeGitStatusState {
+  let signature: string | undefined;
+  return {
+    changeCountByDirectoryPath,
+    directoriesWithChanges,
+    ignoredDirectoryPaths,
+    get signature() {
+      return (signature ??= getGitStatusStateSignature(statusByPath));
+    },
+    statusByPath,
+  };
+}
+
+// A change between two non-ignored statuses leaves every directory marker
+// intact. Return undefined for patches that need the regular update path.
+function tryReplaceGitStatus(
+  previous: FileTreeGitStatusState | null,
+  removeEntries: readonly string[],
+  setEntries: readonly GitStatusEntry[]
+): FileTreeGitStatusState | null | undefined {
+  if (removeEntries.length > 0 || setEntries.length > 1) {
+    return undefined;
+  }
+  if (setEntries.length === 0) {
+    return previous;
+  }
+
+  const entry = setEntries[0];
+  const resolved = resolveGitStatusEntry(entry);
+  if (resolved == null) {
+    return previous;
+  }
+  const current = previous?.statusByPath.get(resolved.canonicalPath);
+  if (current === entry.status) {
+    return previous;
+  }
+  if (
+    previous == null ||
+    current == null ||
+    current === 'ignored' ||
+    entry.status === 'ignored'
+  ) {
+    return undefined;
+  }
+
+  return patchedGitStatusState(
+    new GitStatusOverrides(
+      previous.statusByPath,
+      resolved.canonicalPath,
+      entry.status
+    ),
+    previous
+  );
+}
+
 export function applyFileTreeGitStatusPatch(
   previous: FileTreeGitStatusState | null,
   patch: FileTreeGitStatusPatch | undefined
 ): FileTreeGitStatusState | null {
   const removeEntries = patch?.remove ?? [];
   const setEntries = patch?.set ?? [];
-  if (removeEntries.length === 0 && setEntries.length === 0) {
-    return previous;
+  const replacement = tryReplaceGitStatus(previous, removeEntries, setEntries);
+  if (replacement !== undefined) {
+    return replacement;
   }
 
   const ancestors: string[] = [];
-  const statusByPath = new Map(previous?.statusByPath);
+  const statusByPath =
+    previous?.statusByPath instanceof GitStatusOverrides
+      ? previous.statusByPath.copy()
+      : new Map(previous?.statusByPath);
   const directoriesWithChanges = new Set(previous?.directoriesWithChanges);
   const ignoredDirectoryPaths = new Set(previous?.ignoredDirectoryPaths);
   const changeCountByDirectoryPath = new Map(
@@ -148,13 +217,11 @@ export function applyFileTreeGitStatusPatch(
     return null;
   }
 
-  return {
+  return patchedGitStatusState(statusByPath, {
     changeCountByDirectoryPath,
     directoriesWithChanges,
     ignoredDirectoryPaths,
-    signature: getGitStatusStateSignature(statusByPath),
-    statusByPath,
-  };
+  });
 }
 
 interface GitStatusPathResolution {

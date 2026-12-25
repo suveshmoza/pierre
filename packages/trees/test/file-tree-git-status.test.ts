@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { JSDOM } from 'jsdom';
 
 import {
@@ -110,6 +110,115 @@ describe('file-tree git status', () => {
     expect(patched?.directoriesWithChanges).toEqual(
       new Set(['lib/', 'lib/a/'])
     );
+  });
+
+  test('reapplying a single status skips copying the status map', () => {
+    const state = resolveFileTreeGitStatusState([
+      { path: 'src/generated/', status: 'ignored' },
+      { path: 'src/index.ts', status: 'modified' },
+    ]);
+    if (state == null) {
+      throw new Error('expected initial git status state');
+    }
+
+    const iterate = spyOn(state.statusByPath, Symbol.iterator);
+    const set = [{ path: '/src//generated/', status: 'ignored' }] as const;
+    try {
+      expect(applyFileTreeGitStatusPatch(state, { set })).toBe(state);
+      expect(iterate).not.toHaveBeenCalled();
+    } finally {
+      iterate.mockRestore();
+    }
+
+    const patched = applyFileTreeGitStatusPatch(state, {
+      remove: ['src/index.ts'],
+      set,
+    });
+    expect(patched?.statusByPath.has('src/index.ts')).toBe(false);
+    expect(patched?.ignoredDirectoryPaths.has('src/generated/')).toBe(true);
+  });
+
+  test('replacing a tracked status keeps directory counts and earlier states intact', () => {
+    const initial = resolveFileTreeGitStatusState([
+      { path: 'src/a', status: 'modified' },
+      { path: 'src/b', status: 'added' },
+    ]);
+    if (initial == null) {
+      throw new Error('expected initial git status state');
+    }
+
+    const iterate = spyOn(initial.statusByPath, Symbol.iterator);
+    try {
+      const updated = applyFileTreeGitStatusPatch(initial, {
+        set: [{ path: '/src//a', status: 'added' }],
+      });
+      expect(updated?.statusByPath.get('src/a')).toBe('added');
+      expect(updated?.statusByPath.get('src/b')).toBe('added');
+      expect(updated?.changeCountByDirectoryPath).toBe(
+        initial.changeCountByDirectoryPath
+      );
+      expect(updated?.directoriesWithChanges).toBe(
+        initial.directoriesWithChanges
+      );
+      expect(updated?.ignoredDirectoryPaths).toBe(
+        initial.ignoredDirectoryPaths
+      );
+
+      const reverted = applyFileTreeGitStatusPatch(updated, {
+        set: [{ path: 'src/a', status: 'modified' }],
+      });
+      expect(initial.statusByPath.get('src/a')).toBe('modified');
+      expect(updated?.statusByPath.get('src/a')).toBe('added');
+      expect(reverted?.statusByPath.get('src/a')).toBe('modified');
+      expect(iterate).not.toHaveBeenCalled();
+
+      expect(
+        resolveFileTreeGitStatusState(
+          [
+            { path: 'src/a', status: 'added' },
+            { path: 'src/b', status: 'added' },
+          ],
+          updated
+        )
+      ).toBe(updated);
+      expect(reverted?.signature).toBe(initial.signature);
+    } finally {
+      iterate.mockRestore();
+    }
+  });
+
+  test('successive status replacements preserve order across a later mixed patch', () => {
+    const entries: GitStatusEntry[] = Array.from({ length: 300 }, (_, i) => ({
+      path: `src/${i}`,
+      status: 'modified',
+    }));
+    let state = resolveFileTreeGitStatusState(entries);
+    for (const { path } of entries) {
+      state = applyFileTreeGitStatusPatch(state, {
+        set: [{ path, status: 'added' }],
+      });
+    }
+    if (state == null) {
+      throw new Error('expected patched git status state');
+    }
+
+    const mixed = applyFileTreeGitStatusPatch(state, {
+      remove: ['src/1'],
+      set: [{ path: 'src/2', status: 'ignored' }],
+    });
+    expect(mixed?.statusByPath.get('src/299')).toBe('added');
+    expect(mixed?.statusByPath.has('src/1')).toBe(false);
+    expect(mixed?.changeCountByDirectoryPath.get('src/')).toBe(298);
+    const statuses = state.statusByPath;
+    expect(statuses.size).toBe(entries.length);
+    expect(statuses.has('src/1')).toBe(true);
+    expect(statuses.get('src/2')).toBe('added');
+    expect([...statuses.keys()]).toEqual(entries.map(({ path }) => path));
+    expect([...statuses.values()]).toEqual(entries.map(() => 'added'));
+    expect([...statuses]).toEqual(entries.map(({ path }) => [path, 'added']));
+    const visited = new Map<string, string>();
+    statuses.forEach((status, path) => visited.set(path, status));
+    expect([...visited]).toEqual([...statuses]);
   });
 
   test('incremental patches update only changed status entries', () => {
@@ -684,6 +793,16 @@ describe('file-tree git status', () => {
           'data-item-contains-git-change'
         )
       ).toBe('true');
+
+      fileTree.applyGitStatusPatch({
+        set: [{ path: 'src/index.ts', status: 'added' }],
+      });
+      await flushDom();
+      expect(
+        getItemButton(shadowRoot, dom, 'src/index.ts').getAttribute(
+          'data-item-git-status'
+        )
+      ).toBe('added');
 
       fileTree.applyGitStatusPatch({ remove: ['src/index.ts'] });
       await flushDom();
