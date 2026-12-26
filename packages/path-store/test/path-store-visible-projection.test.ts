@@ -19,6 +19,67 @@ import {
 } from './helpers/storeHarness';
 
 describe('path-store visible projection', () => {
+  test('silent expansion compares directory identities and ignores the root', () => {
+    const store = new PathStore({
+      initialExpansion: 'closed',
+      paths: ['a/file'],
+    });
+    expect(store.replaceExpandedPathsSilently(new Set(['']))).toBe(false);
+    expect(store.replaceExpandedPathsSilently(new Set(['a']))).toBe(true);
+    expect(store.replaceExpandedPathsSilently(new Set(['a']))).toBe(false);
+    expect(store.replaceExpandedPathsSilently(new Set(['a', 'a/', '']))).toBe(
+      false
+    );
+    expect(store.getExpandedDirectoryPaths()).toEqual(['a/']);
+    expect(store.replaceExpandedPathsSilently(new Set(['']))).toBe(true);
+    expect(store.getExpandedDirectoryPaths()).toEqual([]);
+  });
+
+  test('invalid silent expansion leaves the previous projection intact', () => {
+    const store = new PathStore({
+      initialExpandedPaths: ['a/'],
+      paths: ['a/file', 'b/other'],
+    });
+    for (const [invalid, error] of [
+      ['missing', 'Path does not exist: "missing"'],
+      ['a/file', 'Path is not a directory: "a/file"'],
+    ] as const) {
+      expect(() =>
+        store.replaceExpandedPathsSilently(new Set(['b/', invalid]))
+      ).toThrow(error);
+      expect(store.getExpandedDirectoryPaths()).toEqual(['a/']);
+      expect(getVisiblePaths(store)).toEqual(['a/', 'a/file', 'b/']);
+    }
+  });
+
+  test('replaces expansion silently, including descendants of closed folders', () => {
+    for (const initialExpansion of ['closed', 'open', 1] as const) {
+      const store = new PathStore({
+        flattenEmptyDirectories: false,
+        initialExpansion,
+        paths: ['a/nested/item', 'b/other', 'c/file'],
+      });
+      const events = collectWildcardEvents(store);
+      const paths = new Set(['a/nested/', 'b/']);
+      expect(store.replaceExpandedPathsSilently(paths)).toBe(true);
+      expect(store.replaceExpandedPathsSilently(paths)).toBe(false);
+      expect(store.getExpandedDirectoryPaths().sort()).toEqual([
+        'a/nested/',
+        'b/',
+      ]);
+      expect(getVisiblePaths(store)).toEqual(['a/', 'b/', 'b/other', 'c/']);
+
+      expect(store.replaceExpandedPathsSilently(new Set(['a/']))).toBe(true);
+      expect(store.getExpandedDirectoryPaths()).toEqual(['a/']);
+      expect(getVisiblePaths(store)).toEqual(['a/', 'a/nested/', 'b/', 'c/']);
+      expect(store.getVisibleCount()).toBe(4);
+      expect(events).toEqual([]);
+      store.expand('a/nested/');
+      expect(store.getVisibleCount()).toBe(5);
+      expect(events.map((event) => event.operation)).toEqual(['expand']);
+    }
+  });
+
   test('reports projected depth for descendants under flattened rows', () => {
     const store = new PathStore({
       flattenEmptyDirectories: true,

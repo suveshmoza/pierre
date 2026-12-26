@@ -1,11 +1,14 @@
 import { PathStore, type PathStorePreparedInput } from '@pierre/path-store';
 import { getVirtualizationWorkload } from '@pierre/tree-test-data';
+import { deepStrictEqual, strictEqual } from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
 import { preparePresortedFileTreeInput } from '../src/index';
+import { createFileTreeEngine } from '../src/model/engine';
 import { FileTreeController } from '../src/model/FileTreeController';
 import type { FileTreeStickyRowCandidate } from '../src/model/internalTypes';
 import {
@@ -20,7 +23,14 @@ import type {
 } from '../src/model/publicTypes';
 import { wasmEngine } from '../src/wasm';
 
-const PRESET_NAMES = ['get-item', 'sticky-scroll', 'expansion', 'all'] as const;
+const PRESET_NAMES = [
+  'get-item',
+  'sticky-scroll',
+  'expansion',
+  'search',
+  'search-tracked',
+  'all',
+] as const;
 const DEFAULT_PRESET: BenchmarkPresetName = 'get-item';
 const DEFAULT_SAMPLE_COUNT = 8;
 const DEFAULT_WARMUP_COUNT = 1;
@@ -35,6 +45,7 @@ const HUMAN_NAME_MIN_WIDTH = 36;
 const HUMAN_NAME_MAX_WIDTH = 76;
 
 type BenchmarkPresetName = (typeof PRESET_NAMES)[number];
+type SearchWorkload = 'linux' | 'pierre-snapshot' | 'pierre';
 
 interface BenchmarkCliOptions {
   filter?: RegExp;
@@ -57,12 +68,12 @@ interface BenchmarkStats {
 }
 
 interface BenchmarkManifest {
-  category: 'expansion' | 'get-item' | 'sticky-scroll';
+  category: 'expansion' | 'get-item' | 'search' | 'sticky-scroll';
   fileCount: number;
   name: string;
   notes?: readonly string[];
   visibleCount?: number;
-  workload: 'aosp' | 'linux-5x';
+  workload: 'aosp' | 'linux-5x' | SearchWorkload;
 }
 
 interface BenchmarkRunOutput {
@@ -1196,7 +1207,169 @@ function createNoStickyWindowReadScenarioFactory(): BenchmarkScenarioFactory {
   };
 }
 
-function createScenarioFactories(): BenchmarkScenarioFactory[] {
+interface SearchSample {
+  tree: FileTreeController;
+  store: PathStore;
+  rows: readonly FileTreeVisibleRow[];
+}
+
+// The tracked workload exercises raw Git order. The bundled fixtures use
+// prepared input so the default preset works outside a Git checkout.
+function loadSearchWorkload(workload: SearchWorkload) {
+  if (workload === 'pierre') {
+    const paths = execFileSync(
+      'git',
+      ['ls-tree', '-rz', '--name-only', '--full-tree', 'HEAD'],
+      { cwd: getRepoRoot(), encoding: 'utf8' }
+    )
+      .split('\0')
+      .filter(Boolean);
+    return { ordered: PathStore.preparePaths(paths), input: { paths } };
+  }
+  const { presortedFiles } = getVirtualizationWorkload(workload);
+  // The snapshot lists the same Open Graph image twice.
+  const ordered =
+    workload === 'pierre-snapshot'
+      ? [...new Set(presortedFiles)]
+      : presortedFiles;
+  return {
+    ordered,
+    input: { preparedInput: preparePresortedFileTreeInput(ordered) },
+  };
+}
+
+function searchRow({
+  path,
+  depth,
+  isExpanded,
+}: Pick<FileTreeVisibleRow, 'path' | 'depth' | 'isExpanded'>) {
+  return { path, depth, isExpanded };
+}
+
+// Build the expected projection from matching file prefixes and constructor
+// expansion. This never calls the controller's search or expansion update.
+function expectedSearch(paths: readonly string[], query: string) {
+  const matches = (path: string) => path.toLowerCase().includes(query);
+  const files = paths.filter(matches);
+  if (files.length === 0) throw new Error(`No fixture files match "${query}"`);
+  const folders = new Set<string>();
+  for (const path of files) {
+    for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) {
+      folders.add(path.slice(0, i + 1));
+    }
+  }
+  const expanded = [...folders].sort();
+  const store = new PathStore({
+    flattenEmptyDirectories: true,
+    initialExpandedPaths: expanded,
+    paths,
+    presorted: true,
+  });
+  const visible = store
+    .getVisibleSlice(0, store.getVisibleCount() - 1)
+    .filter((row) => folders.has(row.path) || matches(row.path));
+  return {
+    expanded,
+    matches: files.concat(expanded.filter(matches)),
+    rows: visible.slice(0, WINDOW_ROW_COUNT).map(searchRow),
+    visibleCount: visible.length,
+  };
+}
+
+// Prime a fresh tree outside the timer. Preserve the actual timed rows so
+// validation cannot accidentally check a later, already cached viewport.
+function createSearchScenarioFactory(
+  workload: SearchWorkload,
+  action: 'first' | 'refine' | 'backspace' | 'broad',
+  initialQuery: string,
+  query: string
+): BenchmarkScenarioFactory {
+  const name = `search/${action}/${workload}`;
+  return {
+    name,
+    build() {
+      const { ordered, input } = loadSearchWorkload(workload);
+      const expected = expectedSearch(ordered, query);
+      return {
+        manifest: {
+          category: 'search',
+          fileCount: ordered.length,
+          name,
+          notes: [
+            `Search "${initialQuery}" → "${query}" (${expected.matches.length} matches)`,
+          ],
+          visibleCount: expected.visibleCount,
+          workload,
+        },
+        createSample(): SearchSample {
+          // getExpandedPaths() reports the state to restore on search close.
+          // Keep the JS store to check the temporary expansion instead.
+          let store!: PathStore;
+          const tree = new FileTreeController({
+            ...input,
+            engine: createFileTreeEngine({
+              createStore(options) {
+                store = new PathStore(options);
+                return store;
+              },
+            }),
+            flattenEmptyDirectories: true,
+            initialExpansion: 'closed',
+          });
+          if (initialQuery.length > 0) tree.setSearch(initialQuery);
+          return { tree, store, rows: [] };
+        },
+        measure(sample) {
+          const current = sample as SearchSample;
+          current.tree.setSearch(query);
+          current.rows = current.tree.getVisibleRows(0, WINDOW_ROW_COUNT - 1);
+          return current.rows;
+        },
+        destroySample(sample) {
+          const { tree, store, rows } = sample as SearchSample;
+          try {
+            deepStrictEqual(
+              tree.getSearchMatchingPaths(),
+              expected.matches,
+              `${name} matches`
+            );
+            deepStrictEqual(
+              store.getExpandedDirectoryPaths().sort(),
+              expected.expanded,
+              `${name} expansion`
+            );
+            strictEqual(
+              tree.getVisibleCount(),
+              expected.visibleCount,
+              `${name} visible count`
+            );
+            deepStrictEqual(
+              rows.map(searchRow),
+              expected.rows,
+              `${name} viewport`
+            );
+          } finally {
+            tree.destroy();
+          }
+        },
+        sampleCount: DEFAULT_SAMPLE_COUNT,
+        warmupCount: DEFAULT_WARMUP_COUNT,
+      };
+    },
+  };
+}
+
+function createScenarioFactories(
+  preset: BenchmarkPresetName
+): BenchmarkScenarioFactory[] {
+  if (preset === 'search-tracked') {
+    return [
+      createSearchScenarioFactory('pierre', 'first', '', 'search'),
+      createSearchScenarioFactory('pierre', 'refine', 'search', 'search.'),
+      createSearchScenarioFactory('pierre', 'backspace', 'search.', 'search'),
+      createSearchScenarioFactory('pierre', 'broad', 's', 'se'),
+    ];
+  }
   return [
     createGetItemScenarioFactory(),
     createStickyFullLayoutWarmScenarioFactory(),
@@ -1213,6 +1386,10 @@ function createScenarioFactories(): BenchmarkScenarioFactory[] {
     createExpansionControllerToggleScenarioFactory(),
     createSparseExpansionScenarioFactory('js'),
     createSparseExpansionScenarioFactory('wasm'),
+    createSearchScenarioFactory('linux', 'first', '', 'sched'),
+    createSearchScenarioFactory('linux', 'refine', 'sched', 'sched/core.c'),
+    createSearchScenarioFactory('pierre-snapshot', 'first', '', 's'),
+    createSearchScenarioFactory('pierre-snapshot', 'refine', 's', 'se'),
   ];
 }
 
@@ -1226,6 +1403,9 @@ function getPresetFilter(preset: BenchmarkPresetName): RegExp | undefined {
       return /^sticky-scroll\//;
     case 'expansion':
       return /^expansion\//;
+    case 'search':
+    case 'search-tracked':
+      return /^search\//;
   }
 }
 
@@ -1280,12 +1460,14 @@ function printHumanResults(results: readonly BenchmarkResult[]): void {
 
 const cliOptions = parseArgs(process.argv.slice(2));
 const presetFilter = getPresetFilter(cliOptions.preset);
-const selectedFactories = createScenarioFactories().filter((factory) => {
-  if (presetFilter != null && !presetFilter.test(factory.name)) {
-    return false;
+const selectedFactories = createScenarioFactories(cliOptions.preset).filter(
+  (factory) => {
+    if (presetFilter != null && !presetFilter.test(factory.name)) {
+      return false;
+    }
+    return cliOptions.filter == null || cliOptions.filter.test(factory.name);
   }
-  return cliOptions.filter == null || cliOptions.filter.test(factory.name);
-});
+);
 
 if (selectedFactories.length === 0) {
   throw new Error('No benchmark scenarios matched the provided preset/filter.');

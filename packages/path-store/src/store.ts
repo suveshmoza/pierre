@@ -19,6 +19,7 @@ import {
   materializeNodePath,
   movePath,
   recomputeCountsRecursive,
+  recomputeCountsUpwardFrom,
   removePath,
   requireNode,
 } from './canonical';
@@ -401,19 +402,48 @@ export class PathStore {
 
   // Closed-by-default trees track every open folder in the override set.
   // Open and depth defaults also apply to folders hidden by a closed parent.
-  public getExpandedDirectoryPaths(): string[] {
+  private forEachExpandedDirectoryId(visit: (id: NodeId) => void): void {
     const state = this.#state;
     const ids =
       state.defaultExpansion === 'closed'
         ? state.expandedDirectoryIds
         : state.snapshot.directories.keys();
-    const paths: string[] = [];
     for (const id of ids) {
       if (id !== state.snapshot.rootId && isDirectoryExpanded(state, id)) {
-        paths.push(materializeNodePath(state, id));
+        visit(id);
       }
     }
+  }
+
+  public getExpandedDirectoryPaths(): string[] {
+    const paths: string[] = [];
+    this.forEachExpandedDirectoryId((id) =>
+      paths.push(materializeNodePath(this.#state, id))
+    );
     return paths;
+  }
+
+  // Resolve aliases and validate every path before changing expansion.
+  // The tree controller publishes the new projection once.
+  public replaceExpandedPathsSilently(paths: ReadonlySet<string>): boolean {
+    const state = this.#state;
+    const toOpen = new Set<NodeId>();
+    for (const path of paths) {
+      const id = this.requireDirectoryNodeId(path);
+      if (id !== state.snapshot.rootId) toOpen.add(id);
+    }
+    let changed = false;
+    this.forEachExpandedDirectoryId((id) => {
+      if (toOpen.delete(id)) return;
+      setDirectoryExpanded(state, id, false);
+      recomputeCountsUpwardFrom(state, id);
+      changed = true;
+    });
+    for (const id of toOpen) {
+      setDirectoryExpanded(state, id, true);
+      recomputeCountsUpwardFrom(state, id);
+    }
+    return changed || toOpen.size > 0;
   }
 
   // Resolve the directory controlling a flattened row even under a closed ancestor.

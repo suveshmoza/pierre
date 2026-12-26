@@ -57,6 +57,7 @@ type StoreMethods = Pick<
   | 'move'
   | 'on'
   | 'remove'
+  | 'replaceExpandedPathsSilently'
 > & {
   // Page publication can group store calls without taking an engine-specific argument.
   batch(operations: readonly PathStoreOperation[] | (() => void)): void;

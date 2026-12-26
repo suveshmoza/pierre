@@ -542,8 +542,18 @@ From anywhere in the repo:
 moonx trees:test
 moonx trees:test-e2e
 moonx trees:benchmark
+moonx trees:benchmark -- --preset search
+moonx trees:benchmark -- --preset search-tracked --sample-count 11
 moonx trees:benchmark-file-tree-get-item
 moonx trees:profile-file-tree
 moonx trees:typecheck
 moonx trees:build
 ```
+
+The `search` preset uses prepared Linux and Pierre fixtures. The bundled Pierre
+snapshot has 604 unique paths. Use `search-tracked` to benchmark the raw paths
+tracked at `HEAD` (2,341 at `98c084c5`). It measures a first search for
+`search`, appending a period, removing the period, and refining `s` to `se`.
+Each case times one search update and the first viewport on a fresh tree. Setup,
+priming the previous query and validation are outside the timer. Use the same
+Git revision on both sides when comparing changes.

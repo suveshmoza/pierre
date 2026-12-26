@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { JSDOM } from 'jsdom';
 
 import { flushDom, installDom } from './helpers/dom';
@@ -259,6 +259,125 @@ describe('file-tree search', () => {
     expect(matchingPaths).not.toContain('test/index.test.ts');
 
     controller.destroy();
+  });
+
+  test('narrowing a search skips unrelated closed folders', async () => {
+    const { PathStore } = await import('@pierre/path-store');
+    const FileTreeController = await loadFileTreeController();
+    const tree = new FileTreeController({
+      initialExpansion: 'closed',
+      paths: [
+        'src/search.ts',
+        'docs/start.md',
+        ...Array.from({ length: 100 }, (_, i) => `other/${i}/file`),
+      ],
+    });
+    tree.setSearch('s');
+    const docs = tree.getItem('docs/');
+    if (docs == null || !('isExpanded' in docs))
+      throw new Error('Missing docs folder');
+    expect(docs.isExpanded()).toBe(true);
+    const checked = spyOn(PathStore.prototype, 'isExpanded');
+    const collapsed = spyOn(PathStore.prototype, 'collapse');
+    try {
+      tree.setSearch('se');
+      expect(docs.isExpanded()).toBe(false);
+      expect(tree.getSearchMatchingPaths()).toEqual(['src/search.ts']);
+      expect(getVisiblePaths(tree)).toEqual(['src/', 'src/search.ts']);
+      expect(collapsed).not.toHaveBeenCalled();
+      expect(
+        checked.mock.calls.some(([path]) => path.startsWith('other/'))
+      ).toBe(false);
+    } finally {
+      checked.mockRestore();
+      collapsed.mockRestore();
+      tree.destroy();
+    }
+  });
+
+  test('narrowing keeps the same files when a parent stops matching', async () => {
+    const FileTreeController = await loadFileTreeController();
+    const paths = ['Src/File1.ts', 'Src/File2.ts'];
+    const tree = new FileTreeController({ paths });
+    try {
+      tree.setSearch('sr');
+      const matches = tree.getSearchMatchingPaths();
+      tree.setSearch('src/');
+      expect(tree.getSearchMatchingPaths()).toBe(matches);
+      expect(matches).toEqual([...paths, 'Src/']);
+      tree.setSearch('src/fi');
+      expect(tree.getSearchMatchingPaths()).toEqual(paths);
+      expect(getVisiblePaths(tree)).toEqual(['Src/', ...paths]);
+    } finally {
+      tree.destroy();
+    }
+  });
+
+  test('lists matching files and empty folders before sorted implicit directories', async () => {
+    const FileTreeController = await loadFileTreeController();
+    const tree = new FileTreeController({
+      flattenEmptyDirectories: false,
+      paths: [
+        'src.md',
+        'Src/Zulu/guide.md',
+        'Src/Empty/',
+        'Src/alpha/File10.ts',
+        'Src/alpha/file2.ts',
+      ],
+    });
+
+    tree.setSearch('sRc');
+    const matches = tree.getSearchMatchingPaths();
+    expect(matches).toEqual([
+      'Src/alpha/file2.ts',
+      'Src/alpha/File10.ts',
+      'Src/Empty/',
+      'Src/Zulu/guide.md',
+      'src.md',
+      'Src/',
+      'Src/Zulu/',
+      'Src/alpha/',
+    ]);
+    tree.setSearch('src/Z');
+    expect(tree.getSearchMatchingPaths()).toEqual([
+      'Src/Zulu/guide.md',
+      'Src/Zulu/',
+    ]);
+    tree.setSearch('src');
+    expect(tree.getSearchMatchingPaths()).toEqual(matches);
+    tree.destroy();
+  });
+
+  test('refining and clearing a search uses the latest moved and added paths', async () => {
+    const FileTreeController = await loadFileTreeController();
+    const tree = new FileTreeController({
+      paths: ['src/Model.ts', 'src/Modem.ts', 'src/Other.ts'],
+    });
+
+    tree.setSearch('mo');
+    const original = tree.getSearchMatchingPaths();
+    tree.setSearch('mode');
+    tree.move('src/Model.ts', 'src/Model2.ts');
+    tree.add('src/Model1.ts');
+    tree.add('src/Module.ts');
+    tree.setSearch('MODEL');
+    expect(tree.getSearchMatchingPaths()).toEqual([
+      'src/Model1.ts',
+      'src/Model2.ts',
+    ]);
+    expect(original).toEqual(['src/Model.ts', 'src/Modem.ts']);
+    tree.setSearch('mo');
+    expect(tree.getSearchMatchingPaths()).toEqual([
+      'src/Model1.ts',
+      'src/Model2.ts',
+      'src/Modem.ts',
+      'src/Module.ts',
+    ]);
+    tree.setSearch('');
+    expect(tree.getSearchMatchingPaths()).toEqual([]);
+    tree.setSearch('other');
+    expect(tree.getSearchMatchingPaths()).toEqual(['src/Other.ts']);
+    tree.destroy();
   });
 
   test('built-in matcher no longer treats subsequences as matches', async () => {

@@ -719,7 +719,7 @@ export class PathStore {
   // Check expansion by directory ID, including folders hidden by a closed
   // parent. Collect IDs first because writing paths can grow Wasm memory
   // and invalidate the table views.
-  public getExpandedDirectoryPaths(): string[] {
+  #getExpandedDirectoryIds(): number[] {
     const engine = this.#engine;
     const dirs = engine.i32(ArrayId.dNode);
     const meta = engine.i32(ArrayId.meta);
@@ -733,7 +733,31 @@ export class PathStore {
         expanded.push(id);
       }
     }
-    return expanded.map((id) => this.#materializePath(id));
+    return expanded;
+  }
+
+  public getExpandedDirectoryPaths(): string[] {
+    return this.#getExpandedDirectoryIds().map((id) =>
+      this.#materializePath(id)
+    );
+  }
+
+  // Validate the entire replacement first. Keep numeric IDs across Wasm
+  // calls because updates can invalidate views into the directory table.
+  public replaceExpandedPathsSilently(paths: ReadonlySet<string>): boolean {
+    const toOpen = new Set<number>();
+    for (const path of paths) {
+      const id = this.#requireDirectoryNodeId(path);
+      if (id !== ROOT_ID) toOpen.add(id);
+    }
+    let changed = false;
+    for (const id of this.#getExpandedDirectoryIds()) {
+      if (toOpen.delete(id)) continue;
+      this.#setExpandedById(id, false);
+      changed = true;
+    }
+    for (const id of toOpen) this.#setExpandedById(id, true);
+    return changed || toOpen.size > 0;
   }
 
   public getVisibleCount(): number {
@@ -1069,18 +1093,22 @@ export class PathStore {
     }
   }
 
+  #setExpandedById(id: number, expanded: boolean): void {
+    const exports = this.#engine.exports;
+    exports.setExpanded(id, expanded ? 1 : 0);
+    exports.recomputeUpward(id);
+    this.#engine.sync();
+  }
+
   #setExpansion(
     path: string,
     expanded: boolean
   ): PathStoreExpandEvent | PathStoreCollapseEvent | null {
     const id = this.#requireDirectoryNodeId(path);
-    const exports = this.#engine.exports;
-    if ((exports.isExpanded(id) !== 0) === expanded) {
+    if ((this.#engine.exports.isExpanded(id) !== 0) === expanded) {
       return null;
     }
-    exports.setExpanded(id, expanded ? 1 : 0);
-    exports.recomputeUpward(id);
-    this.#engine.sync();
+    this.#setExpandedById(id, expanded);
     return {
       affectedAncestorIds: this.#ancestorIds(id),
       affectedNodeIds: [id],

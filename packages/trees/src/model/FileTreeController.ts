@@ -194,7 +194,6 @@ export class FileTreeController
   #getParentIndexForVisibleRow = (_index: number): number => -1;
   #itemHandles = new Map<string, FileTreeItemHandle>();
   #knownDirectoryPaths: readonly string[] | null = null;
-  #knownDirectoryPathsLowerCase: readonly string[] | null = null;
   #pathRevision = 0;
   #listedPaths: readonly string[] | null = null;
   #listedPathsLowerCase: readonly string[] | null = null;
@@ -215,7 +214,8 @@ export class FileTreeController
   // Search returns the canonical listing first, then matching nonempty
   // directories in path order. Keep the two groups separate during inserts.
   #listedSearchMatches: string[] = [];
-  #implicitSearchMatches = new Set<string>();
+  #listedSearchMatchesLowerCase: readonly string[] | null = null;
+  #implicitSearchMatches = new Map<string, string>();
   #searchMatchingPaths: readonly string[] | null = null;
   #searchExpansion: Set<string> | null = null;
   #searchMode: FileTreeSearchMode;
@@ -746,12 +746,8 @@ export class FileTreeController
         return;
       }
       this.#searchPreviousExpandedPaths = new Set(pathsToRestore.sort());
-    } else {
-      // Only open folders and requested folders can change. Avoid listing
-      // the whole tree to restore a small set of paths.
-      const directories = new Set(this.#store.getExpandedDirectoryPaths());
-      for (const path of expanded) directories.add(path);
-      if (!this.#setExpandedPaths(expanded, directories)) return;
+    } else if (!this.#store.replaceExpandedPathsSilently(expanded)) {
+      return;
     }
     this.#rebuildVisibleProjection(
       this.#refreshSearchAfterMutation(this.#focusedPath),
@@ -1399,7 +1395,7 @@ export class FileTreeController
     // Publish an immutable snapshot only when requested. A stream can append
     // to the private indexes without copying all earlier matches per commit.
     return (this.#searchMatchingPaths ??= this.#listedSearchMatches.concat(
-      [...this.#implicitSearchMatches].sort()
+      [...this.#implicitSearchMatches.keys()].sort()
     ));
   }
 
@@ -1956,8 +1952,7 @@ export class FileTreeController
     return this.#listedPaths;
   }
 
-  // Cache lowercased path keys once so incremental search does not re-normalize
-  // every file and directory path on each keystroke.
+  // Reuse normalized keys when a query changes or the user backspaces.
   #getListedPathsLowerCase(): readonly string[] {
     if (this.#listedPathsLowerCase != null) {
       return this.#listedPathsLowerCase;
@@ -1981,23 +1976,12 @@ export class FileTreeController
     return this.#knownDirectoryPaths;
   }
 
-  #getAllKnownDirectoryPathsLowerCase(): readonly string[] {
-    if (this.#knownDirectoryPathsLowerCase != null) {
-      return this.#knownDirectoryPathsLowerCase;
-    }
-
-    this.#knownDirectoryPathsLowerCase = this.#getAllKnownDirectoryPaths().map(
-      toLowerCaseSearchPath
-    );
-    return this.#knownDirectoryPathsLowerCase;
-  }
-
   #invalidateKnownPathCaches(): void {
     this.#pathRevision++;
     this.#knownDirectoryPaths = null;
-    this.#knownDirectoryPathsLowerCase = null;
     this.#listedPaths = null;
     this.#listedPathsLowerCase = null;
+    this.#listedSearchMatchesLowerCase = null;
   }
 
   #getExpandedDirectoryPaths(): readonly string[] {
@@ -2017,31 +2001,25 @@ export class FileTreeController
     // With an empty query this just reveals the selected rows on close.
     const directories = this.#searchExpansion ?? new Set<string>();
     for (const path of expandedPaths) directories.add(path);
-    this.#setExpandedPaths(expandedPaths, directories);
+    this.#syncDirectoryExpansion(expandedPaths, directories);
   }
 
-  #setExpandedPaths(
+  // Inserts and search restoration affect only a subset of directories.
+  #syncDirectoryExpansion(
     expandedPaths: ReadonlySet<string>,
-    directories: Iterable<string> = this.#getAllKnownDirectoryPaths()
-  ): boolean {
-    let changed = false;
+    directories: Iterable<string>
+  ): void {
     this.#suppressStoreNotifications = true;
     try {
       for (const directoryPath of directories) {
         const shouldExpand = expandedPaths.has(directoryPath);
-        const isExpanded = this.#store.isExpanded(directoryPath);
-        if (shouldExpand && !isExpanded) {
-          this.#store.expand(directoryPath);
-          changed = true;
-        } else if (!shouldExpand && isExpanded) {
-          this.#store.collapse(directoryPath);
-          changed = true;
-        }
+        if (shouldExpand === this.#store.isExpanded(directoryPath)) continue;
+        if (shouldExpand) this.#store.expand(directoryPath);
+        else this.#store.collapse(directoryPath);
       }
     } finally {
       this.#suppressStoreNotifications = false;
     }
-    return changed;
   }
 
   #syncSearchVisibilityState(additions: string[] | null): void {
@@ -2157,8 +2135,15 @@ export class FileTreeController
   }
 
   #allMatchesInclude(query: string): boolean {
-    for (const path of this.#searchMatchPathSet) {
-      if (!path.toLowerCase().includes(query)) return false;
+    for (const key of this.#implicitSearchMatches.values()) {
+      if (!key.includes(query)) return false;
+    }
+    // Streamed additions can change the listing order and invalidate the keys.
+    const keys = this.#listedSearchMatchesLowerCase;
+    for (let i = 0; i < this.#listedSearchMatches.length; i++) {
+      const key =
+        keys?.[i] ?? toLowerCaseSearchPath(this.#listedSearchMatches[i]);
+      if (!key.includes(query)) return false;
     }
     return true;
   }
@@ -2201,6 +2186,8 @@ export class FileTreeController
       );
     }
 
+    const narrowing =
+      !!previousSearch && normalizedValue?.includes(previousSearch) === true;
     this.#searchValue = normalizedValue;
 
     if (!normalizedValue) {
@@ -2209,21 +2196,18 @@ export class FileTreeController
       this.#searchPreviousExpandedPaths.clear();
       this.#searchMatchPathSet.clear();
       this.#listedSearchMatches = [];
+      this.#listedSearchMatchesLowerCase = null;
       this.#implicitSearchMatches.clear();
       this.#searchMatchingPaths = null;
       this.#searchVisiblePathSet = null;
       this.#rebuildVisibleProjection(this.#focusedPath, false);
-    } else if (
-      previousSearch &&
-      normalizedValue.includes(previousSearch) &&
-      this.#allMatchesInclude(normalizedValue)
-    ) {
+    } else if (narrowing && this.#allMatchesInclude(normalizedValue)) {
       // Narrowing a query cannot add matches. When it removes none, reuse
       // the existing projection and move to the first match as usual.
       const first = this.#listedSearchMatches[0];
       if (first != null) this.#focusPathWithoutEmit(first);
     } else {
-      const focusCandidate = this.#refreshActiveSearchState();
+      const focusCandidate = this.#refreshActiveSearchState(narrowing);
       this.#rebuildVisibleProjection(
         focusCandidate,
         this.#searchVisiblePathSet != null
@@ -2279,14 +2263,15 @@ export class FileTreeController
       for (const parent of getAncestorDirectoryPaths(path))
         directories.add(parent);
     }
-    const newMatches: string[] = [];
+    const newMatches: [string, string][] = [];
     for (const path of directories) {
       if (this.#implicitSearchMatches.has(path)) continue;
       if (this.#searchMatchPathSet.has(path)) return null;
-      if (path.toLowerCase().includes(query)) newMatches.push(path);
+      const key = toLowerCaseSearchPath(path);
+      if (key.includes(query)) newMatches.push([path, key]);
     }
-    for (const path of newMatches) {
-      this.#implicitSearchMatches.add(path);
+    for (const [path, key] of newMatches) {
+      this.#implicitSearchMatches.set(path, key);
       this.#searchMatchPathSet.add(path);
     }
     if (added.length > 0 || newMatches.length > 0)
@@ -2306,7 +2291,7 @@ export class FileTreeController
     }
     // New directories may default to open. Apply the same expansion as a
     // fresh search, touching only directories on the added paths.
-    this.#setExpandedPaths(expanded, directories);
+    this.#syncDirectoryExpansion(expanded, directories);
     this.#listedSearchMatches = mergeSearchPaths(
       this.#listedSearchMatches,
       added,
@@ -2325,22 +2310,38 @@ export class FileTreeController
     return added;
   }
 
-  #refreshActiveSearchState(): string | null {
+  #refreshActiveSearchState(narrowing = false): string | null {
     if (this.#searchValue == null || this.#searchValue.length === 0) {
       this.#searchMatchPathSet.clear();
       this.#listedSearchMatches = [];
+      this.#listedSearchMatchesLowerCase = null;
       this.#implicitSearchMatches.clear();
       this.#searchMatchingPaths = null;
       return this.#focusedPath;
     }
 
-    this.#pruneStaleSearchCollapsedOverrides();
+    this.#pruneStaleSearchDirectories(this.#searchCollapsedOverrides);
+    // A saved expansion can outlive the listing. Check it only when the
+    // search index needs rebuilding.
+    if (
+      this.#searchMode === 'expand-matches' &&
+      this.#searchExpansion != null &&
+      this.#listedSearchMatchesLowerCase == null
+    ) {
+      this.#pruneStaleSearchDirectories(this.#searchPreviousExpandedPaths);
+    }
+
     const searchValue = this.#searchValue;
-    const listedPaths = this.#getListedPaths();
-    const listedPathsLowerCase = this.#getListedPathsLowerCase();
+    // A narrower query can only remove matches. Reuse their normalized
+    // keys unless a path mutation invalidated the listing and its order.
+    const previousKeys = narrowing ? this.#listedSearchMatchesLowerCase : null;
+    const listedPaths =
+      previousKeys == null ? this.#getListedPaths() : this.#listedSearchMatches;
+    const listedPathsLowerCase =
+      previousKeys ?? this.#getListedPathsLowerCase();
     const matchingPaths: string[] = [];
+    const matchingKeys: string[] = [];
     const matchingPathSet = new Set<string>();
-    let focusCandidate: string | null = null;
 
     for (let index = 0; index < listedPaths.length; index += 1) {
       const lowerPath = listedPathsLowerCase[index];
@@ -2350,39 +2351,36 @@ export class FileTreeController
 
       const path = listedPaths[index];
       matchingPaths.push(path);
+      matchingKeys.push(lowerPath);
       matchingPathSet.add(path);
-      focusCandidate ??= path;
     }
 
-    this.#implicitSearchMatches.clear();
-    const knownDirectoryPaths = this.#getAllKnownDirectoryPaths();
-    const knownDirectoryPathsLowerCase =
-      this.#getAllKnownDirectoryPathsLowerCase();
-    for (let index = 0; index < knownDirectoryPaths.length; index += 1) {
-      const lowerPath = knownDirectoryPathsLowerCase[index];
-      if (!lowerPath.includes(searchValue)) {
-        continue;
-      }
-
-      const path = knownDirectoryPaths[index];
-      if (matchingPathSet.has(path)) {
-        continue;
-      }
-
-      this.#implicitSearchMatches.add(path);
+    // A matching directory is itself listed when empty. Otherwise every
+    // listed descendant includes its path, so inspect only match ancestors.
+    // getSearchMatchingPaths sorts the implicit group when publishing it.
+    const expandedPaths = collectDirectories(matchingPaths);
+    const implicitMatches = new Map<string, string>();
+    for (const path of expandedPaths) {
+      if (matchingPathSet.has(path)) continue;
+      const key =
+        previousKeys != null
+          ? this.#implicitSearchMatches.get(path)
+          : toLowerCaseSearchPath(path);
+      if (key == null || !key.includes(searchValue)) continue;
+      implicitMatches.set(path, key);
       matchingPathSet.add(path);
-      focusCandidate ??= path;
     }
 
+    this.#implicitSearchMatches = implicitMatches;
     this.#searchMatchPathSet = matchingPathSet;
     this.#listedSearchMatches = matchingPaths;
+    this.#listedSearchMatchesLowerCase = matchingKeys;
     this.#searchMatchingPaths = null;
     const searchVisiblePathSet =
       this.#searchMode === 'hide-non-matches' && matchingPathSet.size > 0
         ? new Set(matchingPathSet)
         : null;
     this.#searchVisiblePathSet = searchVisiblePathSet;
-    const expandedPaths = collectDirectories(matchingPathSet);
     if (searchVisiblePathSet != null) {
       for (const path of expandedPaths) searchVisiblePathSet.add(path);
     }
@@ -2405,8 +2403,8 @@ export class FileTreeController
     }
 
     this.#searchExpansion = expandedPaths;
-    this.#setExpandedPaths(expandedPaths);
-    return focusCandidate ?? this.#focusedPath;
+    this.#store.replaceExpandedPathsSilently(expandedPaths);
+    return matchingPaths[0] ?? this.#focusedPath;
   }
 
   #emit(streamPage = false): void {
@@ -2537,21 +2535,11 @@ export class FileTreeController
     this.#rebuildVisibleProjection(this.#focusedPath, true);
   }
 
-  // Each collapsed-directory override is a directory path. Drop any override
-  // when its directory no longer exists or is no longer a directory. A stale
-  // entry must not affect a later search.
-  #pruneStaleSearchCollapsedOverrides(): void {
-    if (this.#searchCollapsedOverrides.size === 0) {
-      return;
-    }
-
-    for (const collapsedPath of [...this.#searchCollapsedOverrides]) {
-      if (
-        this.resolveMountedDirectoryPathFromInput(collapsedPath) !==
-        collapsedPath
-      ) {
-        this.#searchCollapsedOverrides.delete(collapsedPath);
-      }
+  // A saved path must still identify the same directory in the current tree.
+  #pruneStaleSearchDirectories(paths: Set<string>): void {
+    for (const path of paths) {
+      if (this.resolveMountedDirectoryPathFromInput(path) !== path)
+        paths.delete(path);
     }
   }
 
